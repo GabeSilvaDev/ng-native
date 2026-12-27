@@ -1154,11 +1154,15 @@ export class NativeRendererFactory implements RendererFactory2 {
     const created = this.engine.stats.createdNodes;
     const since = this.unseenSince;
     const committed = since === null ? this.engine.commit() : this.engine.commitUnseen(since);
-    if (since === null && this.engine.stats.createdNodes !== created) {
-      this.unseenSince = before;
-      this.schedule();
-    }
+    this.noteUnseen(before, created);
     return committed;
+  }
+
+  /** Take views created since there had been `created` of them, and `commits` commits, as unseen. */
+  private noteUnseen(commits: number, created: number): void {
+    if (this.unseenSince !== null || this.engine.stats.createdNodes === created) return;
+    this.unseenSince = commits;
+    this.schedule();
   }
 
   /**
@@ -1181,10 +1185,13 @@ export class NativeRendererFactory implements RendererFactory2 {
 
   /** How many change-detection passes are under way, one inside another. */
   private passes = 0;
+  /** The engine's counts as the outermost pass began. */
+  private began = { commits: 0, created: 0 };
 
   begin(): void {
     if (this.passes++ > 0) return;
     this.rendering = true;
+    this.began = { commits: this.engine.stats.commits, created: this.engine.stats.createdNodes };
     this.renderStarted = globalThis.performance?.now?.() ?? Date.now();
   }
 
@@ -1197,6 +1204,9 @@ export class NativeRendererFactory implements RendererFactory2 {
   end(): void {
     if (this.passes > 0 && --this.passes > 0) return;
     this.rendering = false;
+    // A change of conditions commits inside its pass (`changesInOnePass`), and that commit's views
+    // are as unseen as the ones made here.
+    this.noteUnseen(this.began.commits, this.began.created);
     if (this.commit()) this.settleTurn();
 
     // A commit is what starts a transition, because it is where the cascade is recomputed.
@@ -1501,6 +1511,50 @@ function windowedResult(
   };
 }
 
+/**
+ * What `Engine.inOnePass` does in an app: run the changes of a turn with a change-detection pass,
+ * and commit both together.
+ *
+ * In a microtask, so every listener for the device's report has run, a service made after
+ * `watchConditions` among them, and no frame is drawn before it. The pass comes first, so its
+ * bindings are in the commit the change makes. It runs again after, for a signal set by what
+ * hears of the change from the engine (`watchViewport`), and finds nothing to do otherwise.
+ * `factories` are the app's own and each open window's, whose engines follow the app's.
+ */
+function changesInOnePass(
+  injector: EnvironmentInjector,
+  factories: ReadonlySet<NativeRendererFactory>,
+): (change: () => void) => void {
+  const applicationRef = injector.get(ApplicationRef);
+  let waiting: (() => void)[] = [];
+  const pass = () => {
+    if (applicationRef.destroyed) return;
+    try {
+      applicationRef.tick();
+    } catch (error) {
+      // As Angular's own scheduler does with a pass that throws. The change is still made.
+      injector.get(ErrorHandler).handleError(error);
+    }
+  };
+  const run = () => {
+    const changes = waiting;
+    waiting = [];
+    const held = [...factories];
+    for (const factory of held) factory.begin();
+    try {
+      pass();
+      for (const change of changes) if (!applicationRef.destroyed) change();
+      pass();
+    } finally {
+      // One gone since, a window the pass closed or the app itself, has nothing to commit to.
+      for (const factory of held) if (factories.has(factory)) factory.end();
+    }
+  };
+  return (change) => {
+    if (waiting.push(change) === 1) queueMicrotask(run);
+  };
+}
+
 /** A window's size as its engine has it, on the display the app's `Screen` reports. */
 function windowScreen(engine: Engine, app: ScreenSource): ScreenSource {
   const current = () => ({ window: engine.viewport, screen: app.current().screen });
@@ -1581,6 +1635,7 @@ function windowMounter(
   appEngine: Engine,
   engineOptions: EngineOptions,
   injector: EnvironmentInjector,
+  factories: Set<NativeRendererFactory>,
 ): WindowMounter {
   let bootstrapped = false;
   // Once: the router's initial navigation runs for the app, not each time the main window opens
@@ -1627,6 +1682,7 @@ function windowMounter(
         else if (change.replacing) engine.removeGlobalSheet(change.replacing);
       });
       const factory = new NativeRendererFactory(engine);
+      factories.add(factory);
       engine.setOnDirty(factory.commitSoon);
       if (!engineOptions.onError) {
         engine.setOnError((error) => injector.get(ErrorHandler).handleError(error));
@@ -1666,6 +1722,7 @@ function windowMounter(
         stopFonts();
         stopSettled();
         (elementInjector as Partial<{ destroy(): void }>).destroy?.();
+        factories.delete(factory);
         factory.dispose();
         engine.dispose();
       };
@@ -1748,6 +1805,7 @@ export function mount(
   const engine = engineOn(fabric, rootTag, engineOptions);
   installDateParse(engine.dev);
   const factory = new NativeRendererFactory(engine);
+  const factories = new Set([factory]);
   engine.setOnDirty(factory.commitSoon);
   const documentStub = createDocumentStub();
   setDocument(documentStub as unknown as Document);
@@ -1779,7 +1837,8 @@ export function mount(
         provide: WINDOW_MOUNTER,
         // Its own injector by `inject`: an environment initializer can ask for it while the
         // injector is still being made.
-        useFactory: () => windowMounter(fabric, engine, engineOptions, inject(EnvironmentInjector)),
+        useFactory: () =>
+          windowMounter(fabric, engine, engineOptions, inject(EnvironmentInjector), factories),
       },
       ...extraProviders,
     ],
@@ -1814,7 +1873,9 @@ export function mount(
   // it, and an engine still joined to it, after Android recreated the activity, kept itself and
   // every node it had committed, and took the events that have no target.
   const applicationRef = injector.get(ApplicationRef);
+  engine.setInOnePass(changesInOnePass(injector, factories));
   applicationRef.onDestroy(() => {
+    factories.delete(factory);
     factory.dispose();
     engine.dispose();
   });

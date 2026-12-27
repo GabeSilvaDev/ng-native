@@ -16485,6 +16485,24 @@ export class Engine implements HostEngine {
     this.onDirty = fn;
   }
 
+  private onePass: ((change: () => void) => void) | undefined;
+
+  /** Late-bound for the same reason: the host's change detection is built after the engine. */
+  setInOnePass(fn: (change: () => void) => void): void {
+    this.onePass = fn;
+  }
+
+  /**
+   * Run `change`, one the device reported, so that what it commits and what the app binds from the
+   * same report reach native in one commit. The host runs it with a change-detection pass before
+   * the turn ends, once everything listening for the report has heard it. With no host there is no
+   * pass to share, and it runs at once.
+   */
+  inOnePass(change: () => void): void {
+    if (this.onePass) this.onePass(change);
+    else change();
+  }
+
   /** Late-bound for the same reason: the app's `ErrorHandler` lives in an injector built later. */
   setOnError(fn: (error: unknown, topLevelType: string) => void): void {
     this.onError = fn;

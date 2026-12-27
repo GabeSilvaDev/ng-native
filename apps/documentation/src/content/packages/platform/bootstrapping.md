@@ -80,6 +80,8 @@ To change an input once the app is running, call `app.componentRef.setInput(name
 carries `engine.stats` (commit counts and timings) and is what `watchConditions` re-resolves media
 queries against on rotation or a system theme change. Without calling `watchConditions(app.engine)`,
 `dark:` and any responsive layout only ever renders whatever `conditions` was at mount time.
+It runs change detection with the change, so on a new colour scheme what the stylesheet draws and
+what is bound from `ColorScheme.current()` change in one commit.
 `watchConditions` also re-measures every text when the system text size changes; without it a
 text keeps the size it was first measured at, and its glyphs are clipped once they grow.
 `watchConditions` returns a function that stops it. Pass that to `applicationRef.onDestroy`, as

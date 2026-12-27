@@ -4,6 +4,7 @@ import { HostEngine } from '@ng-native/fabric';
 import { NativeStackOutlet } from '../../router/src/native-stack-outlet.ts';
 import { Pressable } from '../../components/src/pressable.ts';
 import { Text } from '../../components/src/text.ts';
+import { View } from '../../components/src/view.ts';
 
 /** A root service every window shares. */
 @Injectable({ providedIn: 'root' })
@@ -95,6 +96,30 @@ export class ScreenWindow {
   }
 
   static readonly made: ScreenWindow[] = [];
+}
+
+/** A window with one colour from its sheet and the same one bound to a signal. */
+@Component({
+  selector: 'x-scheme-window',
+  imports: [View],
+  template: `
+    <view testID="sheet" class="scheme"></view>
+    <view testID="bound" [style]="{ backgroundColor: dark() ? '#000000' : '#ffffff' }"></view>
+  `,
+  styles: `
+    .scheme {
+      background-color: light-dark(#ffffff, #000000);
+    }
+  `,
+})
+export class SchemeWindow {
+  readonly dark = signal(false);
+
+  constructor() {
+    SchemeWindow.made.push(this);
+  }
+
+  static readonly made: SchemeWindow[] = [];
 }
 
 /** A window whose text names a face the app loads after the window has drawn. */
