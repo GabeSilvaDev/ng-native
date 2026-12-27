@@ -62,10 +62,12 @@ describe('Angular HMR', () => {
     assert.equal(instance.count(), 2, 'the component instance survived the swap');
   });
 
-  for (const name of ['Map', 'WeakMap', 'Object', 'Reflect', 'JSON']) {
-    it(`renders and swaps a component named ${name}, a global the HMR code also uses`, async () => {
+  const globals = ['Map', 'WeakMap', 'Object', 'Reflect', 'JSON', 'Date', 'console', 'Promise'];
+  for (const name of [...globals, 'registry', 'entry']) {
+    it(`renders and swaps a component named ${name}, a name the HMR code also uses`, async () => {
       // A class declaration in the file shadows the global of the same name for everything in it,
-      // the HMR code included, which would construct the component for its registry.
+      // the HMR code included, which would construct the component for its registry. The HMR
+      // code's own variables would shadow the class in turn, and register themselves for it.
       const source = readFileSync(fixture('counter.ts'), 'utf8').replaceAll('Counter', name);
       // A file of its own, so the registry holds no other case's component under its name.
       const filename = fixture(`counter-${name}.ts`);
@@ -565,33 +567,37 @@ export class Child {
 export class Parent {}
 `;
 
-  it('renders a component in the same file from its live class, and exports that class', async () => {
-    // The file's own code names the class its latest run defined. Rendered from that, the child
-    // would belong to a class no other module holds and no later edit reaches.
-    const first = await evaluate(family, 'hmr-family', 'a');
-    const { fabric } = await render(first['Parent'] as Type<unknown>);
+  // The HMR code calls the class it hands over `live`, and logs the patch on `console`.
+  for (const name of ['Child', 'live', 'console']) {
+    it(`renders a component in the same file from its live class, and exports that class, named ${name}`, async () => {
+      // The file's own code names the class its latest run defined. Rendered from that, the child
+      // would belong to a class no other module holds and no later edit reaches.
+      const source = family.replaceAll('Child', name);
+      const first = await evaluate(source, `hmr-family-${name}`, 'a');
+      const { fabric } = await render(first['Parent'] as Type<unknown>);
 
-    // The parent's template is edited as well, so its definition is the one this run compiled.
-    const edited = family
-      .replace("return 'a'", "return 'b'")
-      .replace('<view><x-child />', '<view><x-child /><x-child />');
-    const second = await evaluate(edited, 'hmr-family', 'b');
-    await settle();
+      // The parent's template is edited as well, so its definition is the one this run compiled.
+      const edited = source
+        .replace("return 'a'", "return 'b'")
+        .replace('<view><x-child />', '<view><x-child /><x-child />');
+      const second = await evaluate(edited, `hmr-family-${name}`, 'b');
+      await settle();
 
-    assert.deepEqual(reloads, [], 'nothing asked for a reload');
-    assert.match(fabric.render(), /RawText "child b"[\s\S]*RawText "child b"/);
-    assert.equal(second['Child'], first['Child'], 'the file exports the class everyone holds');
-    const parent = first['Parent'] as unknown as {
-      ɵcmp: { directiveDefs(): { type: unknown; selectors: string[][] }[] };
-    };
-    const children = parent.ɵcmp
-      .directiveDefs()
-      .filter((def) => def.selectors[0]![0] === 'x-child');
-    assert.deepEqual(
-      children.map((def) => def.type),
-      [first['Child']],
-    );
-  });
+      assert.deepEqual(reloads, [], 'nothing asked for a reload');
+      assert.match(fabric.render(), /RawText "child b"[\s\S]*RawText "child b"/);
+      assert.equal(second[name], first[name], 'the file exports the class everyone holds');
+      const parent = first['Parent'] as unknown as {
+        ɵcmp: { directiveDefs(): { type: unknown; selectors: string[][] }[] };
+      };
+      const children = parent.ɵcmp
+        .directiveDefs()
+        .filter((def) => def.selectors[0]![0] === 'x-child');
+      assert.deepEqual(
+        children.map((def) => def.type),
+        [first[name]],
+      );
+    });
+  }
 
   it('makes no view again for an edited method, nor for the component beside it', async () => {
     // A view made again loses everything in it: the state of each component, and a stack of
@@ -822,6 +828,55 @@ export const LIMIT = 3;
       'c',
     );
     assert.equal(reloads.length, 1, 'and reloads for its constant');
+  });
+
+  // Variables of the HMR code, from each part of it, and the globals it uses.
+  const taken = ['file', 'registry', 'defs', 'source', 'init', 'log', 'entry', 'stays'];
+  for (const name of [...taken, 'read', 'hand', 'patch', 'swap', 'Date', 'console']) {
+    it(`hands on an edited function named ${name}, a name the HMR code also uses`, async () => {
+      const source = `export function ${name}(n: number): number {
+  return n * 2;
+}
+
+export function later(): () => number {
+  return () => ${name}(2);
+}
+`;
+      const run = metroModule();
+      await evaluate(source, `hmr-named-${name}`, 'a');
+      const held = run.exports as Record<string, (n: number) => number>;
+      assert.equal(held[name]!(2), 4, 'the module loads, and exports the function itself');
+      const kept = (run.exports['later'] as () => () => number)();
+      assert.equal(kept(), 4, "and the file's own code calls it");
+
+      let accepted = 0;
+      // Metro can send one edit twice, and the second time is told apart by when it came.
+      for (const pass of ['b', 'c']) {
+        metroModule().hot.accept = () => void accepted++;
+        await evaluate(source.replace('n * 2', 'n * 3'), `hmr-named-${name}`, pass);
+      }
+
+      assert.deepEqual(reloads, [], 'nothing asked for a reload');
+      assert.equal(accepted, 2, 'and Metro is told the edit has landed');
+      assert.equal(held[name]!(2), 6);
+      assert.equal(kept(), 6, 'a closure made before the edit calls the edited one');
+    });
+  }
+
+  it("loads a file with a function named module, and leaves an edit to it to Metro's reload", async () => {
+    // The file's own `module` is all its code can see, the HMR code included, so there are no
+    // exports to hand an edit to. Not accepted, the edit goes on to the modules that import it.
+    const source = plain.replace('double', 'module');
+    let accepted = 0;
+    const run = () => void (metroModule().hot.accept = () => void accepted++);
+    run();
+    const first = await evaluate(source, 'hmr-named-module', 'a');
+    assert.equal((first['module'] as (n: number) => number)(2), 4);
+
+    run();
+    await evaluate(source.replace('n * 2', 'n * 3'), 'hmr-named-module', 'b');
+
+    assert.equal(accepted, 0);
   });
 
   it('hands on a function that shares its name with a key the module loads', async () => {
