@@ -229,24 +229,27 @@ function hmrBlock(src, filename, components, resources, options, warn) {
     );
     return construction + held.map(([, text]) => text).join('\n');
   };
+  // The records and the functions are written outside the block's own function and passed in, so
+  // each name in them is the file's, whatever the block calls its variables. What they are handed
+  // is read off `arguments`, a name no module can give to anything of its own.
   const records = defs.map(
     ({ className, meta, fields }) =>
       `{ ${fields}, type: ${className}, meta: ${JSON.stringify(hash(meta + built(className)))}, ` +
       `body: ${JSON.stringify(hash(hot?.decorators.get(className) ?? src))}, ` +
-      `rebind: function (live) { ${className} = live; } }`,
+      `rebind: function () { ${className} = arguments[0]; } }`,
   );
   // A declared function's binding is handed the function that stays, so the file's own code
   // calls that one too. A constant's cannot be, and is reached through the exports alone.
   const handed = functions.map(
     ({ local, exported, declared }) =>
       `{ exported: ${JSON.stringify(exported)}, read: function () { return ${local}; }, ` +
-      `write: ${declared ? `function (stays) { ${local} = stays; }` : 'null'} }`,
+      `write: ${declared ? `function () { ${local} = arguments[0]; }` : 'null'} }`,
   );
 
   return `
 if (typeof ngDevMode === "undefined" || ngDevMode) {
 ${applies.join('\n')}
-(function () {
+(function (defs, functions) {
   var registry = (globalThis.__angularNativeHmr ||= new globalThis.Map());
   var pending = (globalThis.__angularNativeHmrPending ||= new globalThis.Map());
   var file = ${JSON.stringify(filename)};
@@ -256,14 +259,15 @@ ${applies.join('\n')}
   // only one of those changed, with its own source as it was, and that is a swap, not a reload.
   var resources = ${JSON.stringify(hash(JSON.stringify(resources ?? null)))};
   var init = ${JSON.stringify(hash(hot?.init ?? shapeSource))};
-  var defs = [${records.join(', ')}];
-  var functions = [${handed.join(', ')}];
   // Whether what calls these classes asks again after a patch: not a library's, whose methods
   // are called by the thousand and are not what an app edits.
   var watched = ${!INSTALLED.test(filename)};
   var previous = registry.get(file);
   // One line per save, and it says why a reload happened when state gets lost.
-  var log = console.log;
+  var log = globalThis.console.log;
+  // Metro's module object, unless the file has a \`module\` of its own, which hides it. Such a file
+  // has no exports to hand an edit to and accepts none, so Metro reloads for it.
+  var metro = typeof module !== "undefined" && module?.exports ? module : null;
 ${SWAP}${PATCH}
   var reload = false;
 
@@ -286,9 +290,9 @@ ${SWAP}${PATCH}
       count: functions.length,
     };
     registry.set(file, entry);
-    if (typeof module !== "undefined") {
+    if (metro) {
       var exported = functions.some(function (fn) { return fn.exported.length; });
-      entry.exports = exported ? kept(module.exports) : module.exports;
+      entry.exports = exported ? kept(metro.exports) : metro.exports;
     }
     hand(entry);
     defs.forEach(function (d) {
@@ -344,18 +348,18 @@ ${SWAP}${PATCH}
   // holding the bundle from before the edit.
   if (!reload) {
     var applied = registry.get(file);
-    applied.at = Date.now();
+    applied.at = globalThis.Date.now();
     applied.loads = globalThis.__angularNativeHmrLoads;
   }
   if (reload) (globalThis.__angularNativeReload || function () {})(file);
-  else if (typeof module !== "undefined") {
+  else if (metro) {
     // A module that imports this file for the first time from here on, a lazy route's, is handed
     // the exports everyone else holds, with the live classes on them.
     var kept = registry.get(file).exports;
-    if (kept) module.exports = kept;
-    if (module.hot) module.hot.accept();
+    if (kept) metro.exports = kept;
+    if (metro.hot) metro.hot.accept();
   }
-})();
+})([${records.join(', ')}], [${handed.join(', ')}]);
 }
 `;
 }
@@ -480,13 +484,13 @@ const SWAP = `
     // A live view with an outlet would lose its screens; one not yet made has none to lose.
     if (def.outlet && !unmade) return false;
     if (styles) type["ɵnativeStyles"] = def.sheet || undefined;
-    console.log("[angular-native] hot " + (template ? "template" : "style") + " swap", def.id);
+    globalThis.console.log("[angular-native] hot " + (template ? "template" : "style") + " swap", def.id);
     try {
       i0.ɵɵreplaceMetadata(type, def.apply, [i0], [], undefined, def.id);
     } catch (error) {
       // The view being rebuilt is already in the tree, half made, and would throw on every
       // change detection from here on. Only a reload gets the screen back.
-      console.error("[angular-native] hot swap failed, reloading", def.id, error);
+      globalThis.console.error("[angular-native] hot swap failed, reloading", def.id, error);
       return false;
     }
     entry.templates.set(def.id, def.template);
@@ -529,7 +533,7 @@ const PATCH = `
   // looks the same from here, and has to reload: but it comes later, or after a module with no
   // update of its own has run, which counts itself in.
   function again(entry) {
-    return Date.now() - entry.at < ${DUPLICATE_WITHIN} && entry.loads === globalThis.__angularNativeHmrLoads;
+    return globalThis.Date.now() - entry.at < ${DUPLICATE_WITHIN} && entry.loads === globalThis.__angularNativeHmrLoads;
   }
   // Called from every function and method a patch can change: what is working a value out when
   // it calls one works it out again after a patch. See hot-epoch.ts in @ng-native/platform.
@@ -669,7 +673,7 @@ const PATCH = `
     var next = def.type;
     var make = next["ɵfac"];
     var cmp = next["ɵcmp"];
-    console.log("[angular-native] hot class patch", def.id);
+    globalThis.console.log("[angular-native] hot class patch", def.id);
     try {
       members(entry, def.id, next.prototype, live.prototype);
       statics(next, live);
@@ -694,7 +698,7 @@ const PATCH = `
       }, [i0], [], undefined, def.id);
     } catch (error) {
       // As for a swap: the view being rebuilt is half made, and only a reload gets it back.
-      console.error("[angular-native] hot class patch failed, reloading", def.id, error);
+      globalThis.console.error("[angular-native] hot class patch failed, reloading", def.id, error);
       return false;
     }
     entry.templates.set(def.id, def.template);
@@ -774,7 +778,7 @@ function collisionQuiet(filename, components) {
   const names = JSON.stringify(components.map((component) => `'${component.className}'`));
   return (
     `if ((typeof ngDevMode === "undefined" || ngDevMode) && globalThis.__angularNativeHmr?.has(` +
-    `${JSON.stringify(filename)})) { const warn = console.warn; const names = ${names}; ` +
+    `${JSON.stringify(filename)})) { const { console, Promise } = globalThis; const warn = console.warn; const names = ${names}; ` +
     `console.warn = function (message) { if (typeof message === "string" && ` +
     `message.includes("NG0912") && names.some((name) => message.includes(name))) return; ` +
     `return warn.apply(console, arguments); }; Promise.resolve().then(() => { console.warn = warn; }); }\n`
