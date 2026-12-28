@@ -202,7 +202,11 @@ describe('a change of conditions while watchConditions runs', () => {
     device.resize(844, 390);
     for (let turn = 0; turn < 10; turn++) await Promise.resolve();
     assert.equal(opacity(), 0, 'on its first frame, not eased to from 1');
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Its first frames are timers, late on a busy machine.
+    const deadline = Date.now() + 2000;
+    while (Number(opacity()) === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
     const entering = Number(opacity());
     assert.ok(entering > 0 && entering < 1, `easing in, at ${entering}`);
   });
@@ -219,6 +223,26 @@ describe('a change of conditions while watchConditions runs', () => {
       assert.equal(opacity(), 0);
     });
   }
+
+  it('has a view the change brings in on screen when its afterNextRender runs', async () => {
+    await start('ReadsTagInDark');
+    const { tags } = fixtures['ReadsTag'] as unknown as { tags: (number | null)[] };
+    tags.length = 0;
+    device.setScheme('dark');
+    await settle();
+    assert.deepEqual(drawn, [[BLACK]]);
+    assert.equal(tags.length, 1);
+    assert.equal(typeof tags[0], 'number');
+  });
+
+  it('tells a viewport watcher of the change once it is drawn', async () => {
+    const { engine } = await start('BoundScheme');
+    const seen: string[][][] = [];
+    engine.watchViewport(() => seen.push([...drawn]));
+    device.setScheme('dark');
+    await settle();
+    assert.deepEqual(seen, [[[BLACK, BLACK]]]);
+  });
 
   it('draws the sheet and reports the error when a binding throws', async () => {
     await start('ThrowsInDark');

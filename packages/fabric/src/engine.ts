@@ -7327,8 +7327,12 @@ function removeMember(name: string, descriptor: PropertyDescriptor): void {
 /**
  * RN-specific helpers, injected rather than imported so the engine stays runnable under Node.
  */
-/** What `Engine.watchShared` reports. A `sheet` change with no `sheet` removes `replacing`. */
+/**
+ * What `Engine.watchShared` reports. A `sheet` change with no `sheet` removes `replacing`, and what
+ * a `conditions` change left is in `Engine.conditions`.
+ */
 export type SharedChange =
+  | { kind: 'conditions' }
   | { kind: 'sheet'; sheet: StyleSheet | null; replacing?: StyleSheet }
   | { kind: 'tokens'; tokens: Readonly<Record<string, TokenValue>> };
 
@@ -8722,8 +8726,8 @@ export class Engine implements HostEngine {
 
   /**
    * Calls `listener` after each change to what a platform with several surfaces keeps the same
-   * on all of them: a global sheet added, replaced or removed, and tokens updated. The engine of
-   * a surface that follows this one applies the change to itself.
+   * on all of them: a global sheet added, replaced or removed, tokens updated, and the conditions
+   * changed. The engine of a surface that follows this one applies the change to itself.
    */
   watchShared(listener: (change: SharedChange) => void): () => void {
     this.sharedWatchers.add(listener);
@@ -9047,7 +9051,13 @@ export class Engine implements HostEngine {
 
   private readonly viewportWatchers = new Set<() => void>();
 
-  /** Calls `listener` after each change of conditions, which is when `viewport` can change. */
+  /** Whether the viewport's watchers are still to hear of a change of conditions. */
+  private viewportUntold = false;
+
+  /**
+   * Calls `listener` after each change of conditions, which is when `viewport` can change, once it
+   * has been committed.
+   */
   watchViewport(listener: () => void): () => void {
     this.viewportWatchers.add(listener);
     return () => this.viewportWatchers.delete(listener);
@@ -9074,10 +9084,37 @@ export class Engine implements HostEngine {
     this.layoutStale = true;
     // The window's size is the room everything is in: see `heldIn`.
     this.changesHeld = false;
+    this.sharedChanged({ kind: 'conditions' });
     // Committed here rather than left to the next change-detection pass, because there may not
     // be one: no view is dirty, so a tick does no work and never reaches the renderer at all.
     this.commit();
+    this.viewportUntold = true;
+    if (!this.commitsHeld) this.tellViewport();
+  }
+
+  private tellViewport(): void {
+    if (!this.viewportUntold) return;
+    this.viewportUntold = false;
     for (const watcher of this.viewportWatchers) watcher();
+  }
+
+  private commitsHeld = false;
+
+  /**
+   * Leave what changes from here for the next commit after `letCommit`, for a host to commit it
+   * with a change-detection pass. See `inOnePass`.
+   */
+  holdCommits(): void {
+    this.commitsHeld = true;
+  }
+
+  /**
+   * Commit again as asked. The viewport's watchers hear of a change made while commits were held
+   * from the function returned, which the host calls once it has committed the change.
+   */
+  letCommit(): () => void {
+    this.commitsHeld = false;
+    return () => this.tellViewport();
   }
 
   // --- mutation API -----------------------------------------------------
@@ -10807,6 +10844,7 @@ export class Engine implements HostEngine {
    * optimisation.
    */
   commit(): boolean {
+    if (this.commitsHeld) return false;
     const outer = wordsLines === undefined;
     if (outer) wordsLines = new WeakMap();
     try {

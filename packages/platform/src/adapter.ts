@@ -1154,15 +1154,11 @@ export class NativeRendererFactory implements RendererFactory2 {
     const created = this.engine.stats.createdNodes;
     const since = this.unseenSince;
     const committed = since === null ? this.engine.commit() : this.engine.commitUnseen(since);
-    this.noteUnseen(before, created);
+    if (since === null && this.engine.stats.createdNodes !== created) {
+      this.unseenSince = before;
+      this.schedule();
+    }
     return committed;
-  }
-
-  /** Take views created since there had been `created` of them, and `commits` commits, as unseen. */
-  private noteUnseen(commits: number, created: number): void {
-    if (this.unseenSince !== null || this.engine.stats.createdNodes === created) return;
-    this.unseenSince = commits;
-    this.schedule();
   }
 
   /**
@@ -1185,13 +1181,10 @@ export class NativeRendererFactory implements RendererFactory2 {
 
   /** How many change-detection passes are under way, one inside another. */
   private passes = 0;
-  /** The engine's counts as the outermost pass began. */
-  private began = { commits: 0, created: 0 };
 
   begin(): void {
     if (this.passes++ > 0) return;
     this.rendering = true;
-    this.began = { commits: this.engine.stats.commits, created: this.engine.stats.createdNodes };
     this.renderStarted = globalThis.performance?.now?.() ?? Date.now();
   }
 
@@ -1204,9 +1197,6 @@ export class NativeRendererFactory implements RendererFactory2 {
   end(): void {
     if (this.passes > 0 && --this.passes > 0) return;
     this.rendering = false;
-    // A change of conditions commits inside its pass (`changesInOnePass`), and that commit's views
-    // are as unseen as the ones made here.
-    this.noteUnseen(this.began.commits, this.began.created);
     if (this.commit()) this.settleTurn();
 
     // A commit is what starts a transition, because it is where the cascade is recomputed.
@@ -1512,14 +1502,16 @@ function windowedResult(
 }
 
 /**
- * What `Engine.inOnePass` does in an app: run the changes of a turn with a change-detection pass,
- * and commit both together.
+ * What `Engine.inOnePass` does in an app: run the changes of a turn, and commit them with what a
+ * change-detection pass draws.
  *
  * In a microtask, so every listener for the device's report has run, a service made after
- * `watchConditions` among them, and no frame is drawn before it. The pass comes first, so its
- * bindings are in the commit the change makes. It runs again after, for a signal set by what
- * hears of the change from the engine (`watchViewport`), and finds nothing to do otherwise.
- * `factories` are the app's own and each open window's, whose engines follow the app's.
+ * `watchConditions` among them, and no frame is drawn before it. The changes are made with commits
+ * held, and the pass commits them with its bindings as it ends, before Angular runs the
+ * `afterNextRender` of a view it made: `[workletStyle]` reads the view's native tag there. What
+ * listens to `watchViewport` hears of the change after that, with the change on screen to measure,
+ * and a second pass draws the signals it sets. `factories` are the app's own and each open window's,
+ * whose engines follow the app's.
  */
 function changesInOnePass(
   injector: EnvironmentInjector,
@@ -1539,21 +1531,35 @@ function changesInOnePass(
       return false;
     }
   };
+  /** Make the changes with commits held, and return what tells each engine's viewport watchers. */
+  const make = (changes: readonly (() => void)[]): Map<NativeRendererFactory, () => void> => {
+    const held = [...factories];
+    const tell = new Map<NativeRendererFactory, () => void>();
+    for (const factory of held) factory.engine.holdCommits();
+    try {
+      for (const change of changes) change();
+    } finally {
+      for (const factory of held) tell.set(factory, factory.engine.letCommit());
+    }
+    return tell;
+  };
   const run = () => {
     const changes = waiting;
     waiting = [];
-    const held = [...factories];
-    for (const factory of held) factory.begin();
-    try {
-      const finished = pass();
-      for (const change of changes) if (!applicationRef.destroyed) change();
-      // One that threw may have left views to check, and would report the same error again. A signal the
-      // change set is drawn by Angular's own scheduler then.
-      if (finished) pass();
-    } finally {
-      // One gone since, a window the pass closed or the app itself, has nothing to commit to.
-      for (const factory of held) if (factories.has(factory)) factory.end();
+    if (applicationRef.destroyed) return;
+    const tell = make(changes);
+    const finished = pass();
+    // The pass commits only the windows it had a view to check in. One gone since, a window the
+    // pass closed or the app itself, has nothing to commit to.
+    for (const factory of tell.keys()) {
+      if (!factories.has(factory)) continue;
+      factory.begin();
+      factory.end();
     }
+    for (const [factory, tellWatchers] of tell) if (factories.has(factory)) tellWatchers();
+    // One that threw may have left views to check, and would report the same error again. A signal
+    // a watcher set is drawn by Angular's own scheduler then.
+    if (finished) pass();
   };
   return (change) => {
     if (waiting.push(change) === 1) queueMicrotask(run);
@@ -1680,7 +1686,8 @@ function windowMounter(
       // The app's hairline is for the app's screen. A window the host has given a scale of its own
       // keeps the hairline of the screen it is on.
       const stopSharing = appEngine.watchShared((change) => {
-        if (change.kind === 'tokens') {
+        if (change.kind === 'conditions') followApp();
+        else if (change.kind === 'tokens') {
           const shared = withoutOwn(change.tokens);
           if (Object.keys(shared).length > 0) engine.updateTokens(shared);
         } else if (change.sheet) engine.addGlobalSheet(change.sheet, change.replacing);
@@ -1703,7 +1710,6 @@ function windowMounter(
         if (next) engine.updateConditions(next);
       };
       if (appEngine.root.classes?.has('dark')) engine.addClass(engine.root, 'dark');
-      const stopFollowing = appEngine.watchViewport(followApp);
       // A window's text naming a face that registers late is laid out again, as `mount` does for
       // the app's own surface.
       const stopFonts = onFontsRegistered((families) => engine.fontsRegistered(families));
@@ -1722,7 +1728,6 @@ function windowMounter(
         ],
       });
       const stop = () => {
-        stopFollowing();
         stopSharing();
         stopFonts();
         stopSettled();

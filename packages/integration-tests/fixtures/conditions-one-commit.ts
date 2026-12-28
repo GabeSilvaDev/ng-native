@@ -1,5 +1,6 @@
-import { afterNextRender, Component, inject, input, signal } from '@angular/core';
+import { afterNextRender, Component, ElementRef, inject, input, signal } from '@angular/core';
 import { View } from '@ng-native/components';
+import { type Engine, type EngineNode, HostEngine } from '@ng-native/fabric';
 import { ColorScheme, Screen } from '@ng-native/device';
 
 const SHEET = `
@@ -173,4 +174,34 @@ export class SettlesLate {
 export class SettlesWhenWide {
   readonly shown = input(false);
   protected readonly screen = inject(Screen);
+}
+
+/** A view that reads its native tag once it has rendered, as `[nativeGesture]` does to attach. */
+@Component({
+  selector: 'app-reads-tag',
+  imports: [View],
+  template: `<view class="scheme"></view>`,
+  styles: SHEET,
+})
+export class ReadsTag {
+  static readonly tags: (number | null)[] = [];
+
+  constructor() {
+    const engine = inject(HostEngine) as Engine;
+    const host = inject<ElementRef<EngineNode>>(ElementRef).nativeElement;
+    afterNextRender(() => ReadsTag.tags.push(engine.tagOf(host.childList[0]!)));
+  }
+}
+
+@Component({
+  selector: 'app-reads-tag-in-dark',
+  imports: [ReadsTag],
+  template: `
+    @if (scheme.current() === 'dark') {
+      <app-reads-tag />
+    }
+  `,
+})
+export class ReadsTagInDark {
+  protected readonly scheme = inject(ColorScheme);
 }
