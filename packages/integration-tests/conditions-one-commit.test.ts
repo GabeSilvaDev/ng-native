@@ -225,7 +225,26 @@ describe('a change of conditions while watchConditions runs', () => {
     device.setScheme('dark');
     await settle();
     assert.deepEqual(drawn.at(-1), [BLACK]);
+    assert.equal(errors.length, 1);
     assert.match(String(errors[0]), /no name in the dark/);
+  });
+
+  it('reports the error once when the pass that threw left views to check', async () => {
+    await start('ThrowsInDarkTwice');
+    device.setScheme('dark');
+    await settle();
+    assert.deepEqual(drawn.at(-1), [BLACK, BLACK]);
+    assert.equal(errors.length, 1);
+  });
+
+  it('still draws what a viewport watcher sets when a binding throws', async () => {
+    const { engine, componentRef } = await start('ThrowsBesideWatcher');
+    const { dark } = componentRef.instance as { dark: WritableSignal<boolean> };
+    engine.watchViewport(() => dark.set(engine.conditions?.colorScheme === 'dark'));
+    device.setScheme('dark');
+    await settle();
+    assert.deepEqual(drawn.at(-1), [BLACK, BLACK]);
+    assert.equal(errors.length, 1);
   });
 
   it('draws nothing more once the change itself destroys the app', async () => {

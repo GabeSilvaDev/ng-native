@@ -77,6 +77,30 @@ export class ThrowsInDark {
   }
 }
 
+/** `ThrowsInDark` twice: the pass stops at the first, with the second still to be checked. */
+@Component({
+  selector: 'app-throws-in-dark-twice',
+  imports: [ThrowsInDark],
+  template: `
+    <app-throws-in-dark />
+    <app-throws-in-dark />
+  `,
+})
+export class ThrowsInDarkTwice {}
+
+/** `ThrowsInDark` beside a colour bound to a signal the test sets from `engine.watchViewport`. */
+@Component({
+  selector: 'app-throws-beside-watcher',
+  imports: [ThrowsInDark, View],
+  template: `
+    <view [style]="{ backgroundColor: dark() ? '#000000' : '#ffffff' }"></view>
+    <app-throws-in-dark />
+  `,
+})
+export class ThrowsBesideWatcher {
+  readonly dark = signal(false);
+}
+
 /** A colour bound to a signal the test sets from `engine.watchViewport`. */
 @Component({
   selector: 'app-bound-watcher',

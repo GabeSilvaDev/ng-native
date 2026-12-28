@@ -1527,13 +1527,16 @@ function changesInOnePass(
 ): (change: () => void) => void {
   const applicationRef = injector.get(ApplicationRef);
   let waiting: (() => void)[] = [];
-  const pass = () => {
-    if (applicationRef.destroyed) return;
+  /** Whether the pass finished. */
+  const pass = (): boolean => {
+    if (applicationRef.destroyed) return false;
     try {
       applicationRef.tick();
+      return true;
     } catch (error) {
       // As Angular's own scheduler does with a pass that throws. The change is still made.
       injector.get(ErrorHandler).handleError(error);
+      return false;
     }
   };
   const run = () => {
@@ -1542,9 +1545,11 @@ function changesInOnePass(
     const held = [...factories];
     for (const factory of held) factory.begin();
     try {
-      pass();
+      const finished = pass();
       for (const change of changes) if (!applicationRef.destroyed) change();
-      pass();
+      // One that threw may have left views to check, and would report the same error again. A signal the
+      // change set is drawn by Angular's own scheduler then.
+      if (finished) pass();
     } finally {
       // One gone since, a window the pass closed or the app itself, has nothing to commit to.
       for (const factory of held) if (factories.has(factory)) factory.end();
