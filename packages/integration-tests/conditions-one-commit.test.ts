@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { afterEach, before, beforeEach, describe, it } from 'node:test';
-import { ErrorHandler, type Type, type WritableSignal } from '@angular/core';
+import { createComponent, ErrorHandler, type Type, type WritableSignal } from '@angular/core';
 import { ColorScheme, currentConditions, watchConditions } from '@ng-native/device';
 import { mount, type MountResult } from '@ng-native/platform';
 import { createFakeFabric, settle, type FakeFabricNode } from '@ng-native/testing';
@@ -155,6 +155,22 @@ describe('a change of conditions while watchConditions runs', () => {
     device.setScheme('dark');
     await Promise.resolve();
     assert.deepEqual(drawn, [[BLACK, BLACK]]);
+  });
+
+  it('draws it once in two attached views, as a screen of the native router is', async () => {
+    const { applicationRef, engine } = await start('BoundScheme');
+    const host = engine.createElement('view');
+    engine.appendChild(engine.root, host);
+    const screen = createComponent(fixtures['BoundScheme']!, {
+      environmentInjector: applicationRef.injector,
+      hostElement: host as unknown as Element,
+    });
+    applicationRef.attachView(screen.hostView);
+    await settle();
+    drawn.length = 0;
+    device.setScheme('dark');
+    await settle();
+    assert.deepEqual(drawn, [[BLACK, BLACK, BLACK, BLACK]]);
   });
 
   it('draws a scheme the app sets with ColorScheme.set() once', async () => {

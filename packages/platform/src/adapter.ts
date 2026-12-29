@@ -7,6 +7,7 @@
  * device.
  */
 import {
+  afterEveryRender,
   APP_BOOTSTRAP_LISTENER,
   ApplicationInitStatus,
   ApplicationRef,
@@ -1506,9 +1507,9 @@ function windowedResult(
  * change-detection pass draws.
  *
  * In a microtask, so every listener for the device's report has run, a service made after
- * `watchConditions` among them, and no frame is drawn before it. The changes are made with commits
- * held, and the pass commits them with its bindings as it ends, before Angular runs the
- * `afterNextRender` of a view it made: `[workletStyle]` reads the view's native tag there. What
+ * `watchConditions` among them, and no frame is drawn before it. Commits are held while the changes
+ * are made and every attached view is checked, then made before Angular runs the `afterNextRender`
+ * of a view the pass made: `[workletStyle]` reads the view's native tag there. What
  * listens to `watchViewport` hears of the change after that, with the change on screen to measure,
  * and a second pass draws the signals it sets. `factories` are the app's own and each open window's,
  * whose engines follow the app's.
@@ -1531,30 +1532,36 @@ function changesInOnePass(
       return false;
     }
   };
-  /** Make the changes with commits held, and return what tells each engine's viewport watchers. */
-  const make = (changes: readonly (() => void)[]): Map<NativeRendererFactory, () => void> => {
-    const held = [...factories];
-    const tell = new Map<NativeRendererFactory, () => void>();
-    for (const factory of held) factory.engine.holdCommits();
-    try {
-      for (const change of changes) change();
-    } finally {
-      for (const factory of held) tell.set(factory, factory.engine.letCommit());
-    }
-    return tell;
-  };
+  /** Commits what a pass under way has held, or undefined with nothing held. */
+  let commitHeld: (() => void) | undefined;
+  // Angular checks each attached view, a screen of the native router among them, as a pass of its
+  // own with an `end()` of its own. Its render hooks run once every view is checked, and this one,
+  // made before any component, is the first of them.
+  afterEveryRender({ earlyRead: () => commitHeld?.() }, { injector });
   const run = () => {
     const changes = waiting;
     waiting = [];
     if (applicationRef.destroyed) return;
-    const tell = make(changes);
-    const finished = pass();
-    // The pass commits only the windows it had a view to check in. One gone since, a window the
-    // pass closed or the app itself, has nothing to commit to.
-    for (const factory of tell.keys()) {
-      if (!factories.has(factory)) continue;
-      factory.begin();
-      factory.end();
+    const held = [...factories];
+    const tell = new Map<NativeRendererFactory, () => void>();
+    for (const factory of held) factory.engine.holdCommits();
+    commitHeld = () => {
+      commitHeld = undefined;
+      for (const factory of held) tell.set(factory, factory.engine.letCommit());
+      for (const factory of held) {
+        // A window the pass closed, or the app itself, has nothing to commit to.
+        if (!factories.has(factory)) continue;
+        factory.begin();
+        factory.end();
+      }
+    };
+    let finished = false;
+    try {
+      for (const change of changes) change();
+      finished = pass();
+    } finally {
+      // Where no view was checked, or one threw, no render hook ran.
+      commitHeld?.();
     }
     for (const [factory, tellWatchers] of tell) if (factories.has(factory)) tellWatchers();
     // One that threw may have left views to check, and would report the same error again. A signal
