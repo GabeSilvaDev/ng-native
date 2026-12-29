@@ -7,6 +7,7 @@
  * device.
  */
 import {
+  afterEveryRender,
   APP_BOOTSTRAP_LISTENER,
   ApplicationInitStatus,
   ApplicationRef,
@@ -1501,6 +1502,77 @@ function windowedResult(
   };
 }
 
+/**
+ * What `Engine.inOnePass` does in an app: run the changes of a turn, and commit them with what a
+ * change-detection pass draws.
+ *
+ * In a microtask, so every listener for the device's report has run, a service made after
+ * `watchConditions` among them, and no frame is drawn before it. Commits are held while the changes
+ * are made and every attached view is checked, then made before Angular runs the `afterNextRender`
+ * of a view the pass made: `[workletStyle]` reads the view's native tag there. What
+ * listens to `watchViewport` hears of the change after that, with the change on screen to measure,
+ * and a second pass draws the signals it sets. `factories` are the app's own and each open window's,
+ * whose engines follow the app's.
+ */
+function changesInOnePass(
+  injector: EnvironmentInjector,
+  factories: ReadonlySet<NativeRendererFactory>,
+): (change: () => void) => void {
+  const applicationRef = injector.get(ApplicationRef);
+  let waiting: (() => void)[] = [];
+  /** Whether the pass finished. */
+  const pass = (): boolean => {
+    if (applicationRef.destroyed) return false;
+    try {
+      applicationRef.tick();
+      return true;
+    } catch (error) {
+      // As Angular's own scheduler does with a pass that throws. The change is still made.
+      injector.get(ErrorHandler).handleError(error);
+      return false;
+    }
+  };
+  /** Commits what a pass under way has held, or undefined with nothing held. */
+  let commitHeld: (() => void) | undefined;
+  // Angular checks each attached view, a screen of the native router among them, as a pass of its
+  // own with an `end()` of its own. Its render hooks run once every view is checked, and this one,
+  // made before any component, is the first of them.
+  afterEveryRender({ earlyRead: () => commitHeld?.() }, { injector });
+  const run = () => {
+    const changes = waiting;
+    waiting = [];
+    if (applicationRef.destroyed) return;
+    const held = [...factories];
+    const tell = new Map<NativeRendererFactory, () => void>();
+    for (const factory of held) factory.engine.holdCommits();
+    commitHeld = () => {
+      commitHeld = undefined;
+      for (const factory of held) tell.set(factory, factory.engine.letCommit());
+      for (const factory of held) {
+        // A window the pass closed, or the app itself, has nothing to commit to.
+        if (!factories.has(factory)) continue;
+        factory.begin();
+        factory.end();
+      }
+    };
+    let finished = false;
+    try {
+      for (const change of changes) change();
+      finished = pass();
+    } finally {
+      // Where no view was checked, or one threw, no render hook ran.
+      commitHeld?.();
+    }
+    for (const [factory, tellWatchers] of tell) if (factories.has(factory)) tellWatchers();
+    // One that threw may have left views to check, and would report the same error again. A signal
+    // a watcher set is drawn by Angular's own scheduler then.
+    if (finished) pass();
+  };
+  return (change) => {
+    if (waiting.push(change) === 1) queueMicrotask(run);
+  };
+}
+
 /** A window's size as its engine has it, on the display the app's `Screen` reports. */
 function windowScreen(engine: Engine, app: ScreenSource): ScreenSource {
   const current = () => ({ window: engine.viewport, screen: app.current().screen });
@@ -1581,6 +1653,7 @@ function windowMounter(
   appEngine: Engine,
   engineOptions: EngineOptions,
   injector: EnvironmentInjector,
+  factories: Set<NativeRendererFactory>,
 ): WindowMounter {
   let bootstrapped = false;
   // Once: the router's initial navigation runs for the app, not each time the main window opens
@@ -1620,13 +1693,15 @@ function windowMounter(
       // The app's hairline is for the app's screen. A window the host has given a scale of its own
       // keeps the hairline of the screen it is on.
       const stopSharing = appEngine.watchShared((change) => {
-        if (change.kind === 'tokens') {
+        if (change.kind === 'conditions') followApp();
+        else if (change.kind === 'tokens') {
           const shared = withoutOwn(change.tokens);
           if (Object.keys(shared).length > 0) engine.updateTokens(shared);
         } else if (change.sheet) engine.addGlobalSheet(change.sheet, change.replacing);
         else if (change.replacing) engine.removeGlobalSheet(change.replacing);
       });
       const factory = new NativeRendererFactory(engine);
+      factories.add(factory);
       engine.setOnDirty(factory.commitSoon);
       if (!engineOptions.onError) {
         engine.setOnError((error) => injector.get(ErrorHandler).handleError(error));
@@ -1642,7 +1717,6 @@ function windowMounter(
         if (next) engine.updateConditions(next);
       };
       if (appEngine.root.classes?.has('dark')) engine.addClass(engine.root, 'dark');
-      const stopFollowing = appEngine.watchViewport(followApp);
       // A window's text naming a face that registers late is laid out again, as `mount` does for
       // the app's own surface.
       const stopFonts = onFontsRegistered((families) => engine.fontsRegistered(families));
@@ -1661,11 +1735,11 @@ function windowMounter(
         ],
       });
       const stop = () => {
-        stopFollowing();
         stopSharing();
         stopFonts();
         stopSettled();
         (elementInjector as Partial<{ destroy(): void }>).destroy?.();
+        factories.delete(factory);
         factory.dispose();
         engine.dispose();
       };
@@ -1748,6 +1822,7 @@ export function mount(
   const engine = engineOn(fabric, rootTag, engineOptions);
   installDateParse(engine.dev);
   const factory = new NativeRendererFactory(engine);
+  const factories = new Set([factory]);
   engine.setOnDirty(factory.commitSoon);
   const documentStub = createDocumentStub();
   setDocument(documentStub as unknown as Document);
@@ -1779,7 +1854,8 @@ export function mount(
         provide: WINDOW_MOUNTER,
         // Its own injector by `inject`: an environment initializer can ask for it while the
         // injector is still being made.
-        useFactory: () => windowMounter(fabric, engine, engineOptions, inject(EnvironmentInjector)),
+        useFactory: () =>
+          windowMounter(fabric, engine, engineOptions, inject(EnvironmentInjector), factories),
       },
       ...extraProviders,
     ],
@@ -1814,7 +1890,9 @@ export function mount(
   // it, and an engine still joined to it, after Android recreated the activity, kept itself and
   // every node it had committed, and took the events that have no target.
   const applicationRef = injector.get(ApplicationRef);
+  engine.setInOnePass(changesInOnePass(injector, factories));
   applicationRef.onDestroy(() => {
+    factories.delete(factory);
     factory.dispose();
     engine.dispose();
   });

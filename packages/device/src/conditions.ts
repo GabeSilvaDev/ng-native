@@ -27,6 +27,8 @@ interface Resolves<Node = unknown> {
   remeasureText?(): void;
   /** Merge custom properties into the root's, as `--hairline` after the pixel ratio changed. */
   updateTokens?(tokens: Readonly<Record<string, TokenValue>>): void;
+  /** Run a change so it and what the app binds from the same report are one commit. */
+  inOnePass?(change: () => void): void;
 }
 
 /**
@@ -123,6 +125,18 @@ export function watchConditions<Node>(
   const colors = colorSchemeSource();
   const accessibility = accessibilitySource();
 
+  let stopped = false;
+  // `ColorScheme`, `Screen` and `Accessibility` follow the same reports, and what is bound from
+  // them waits for change detection. Committed here and now, the stylesheets would be drawn in the
+  // new scheme or size before those bindings are.
+  const report = (change: () => void) => {
+    const run = () => {
+      if (!stopped) change();
+    };
+    if (engine.inOnePass) engine.inOnePass(run);
+    else run();
+  };
+
   let conditions = currentConditions();
   const push = (change: Partial<Conditions>) => {
     conditions = { ...conditions, ...change };
@@ -144,8 +158,10 @@ export function watchConditions<Node>(
   const resize = (change: Partial<Conditions>, next: number) => {
     const rescaled = next !== scale;
     scale = next;
-    push({ ...change, fontScale: next });
-    if (rescaled) engine.remeasureText?.();
+    report(() => {
+      push({ ...change, fontScale: next });
+      if (rescaled) engine.remeasureText?.();
+    });
   };
 
   // The hairline for the pixel ratio now in effect, handed over only when that changes.
@@ -155,22 +171,22 @@ export function watchConditions<Node>(
     resize({ width: window.width, height: window.height, pixelRatio: next }, systemFontScale());
     if (next === ratio) return;
     ratio = next;
-    engine.updateTokens?.(hairlineTokens(next));
+    report(() => engine.updateTokens?.(hairlineTokens(next)));
   });
-  const scheme = colors.subscribe((colorScheme) => push({ colorScheme }));
+  const scheme = colors.subscribe((colorScheme) => report(() => push({ colorScheme })));
   let heardReduceMotion = false;
-  let stopped = false;
   const settings = accessibility.subscribe((change) => {
     if (change.fontScale !== undefined && change.fontScale !== scale) resize({}, change.fontScale);
     if (change.reduceMotion !== undefined) {
       heardReduceMotion = true;
-      push({ reducedMotion: change.reduceMotion });
+      const reducedMotion = change.reduceMotion;
+      report(() => push({ reducedMotion }));
     }
   });
   // A read that fails leaves no reduced motion, as the first paint assumed.
   accessibility.current().then(
     ({ reduceMotion }) =>
-      !stopped && !heardReduceMotion && reduceMotion && push({ reducedMotion: true }),
+      !heardReduceMotion && reduceMotion && report(() => push({ reducedMotion: true })),
     () => {},
   );
 

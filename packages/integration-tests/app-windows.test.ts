@@ -398,6 +398,7 @@ describe('what each window has of its own', () => {
       root: { classList: { contains(name: string): boolean } };
     };
   };
+  type SchemeWindow = { dark: { set(value: boolean): void } };
   const made = () => (fixtures['ScreenWindow'] as unknown as { made: Made[] }).made;
   const light: Conditions = { width: 1200, height: 800, colorScheme: 'light' };
 
@@ -436,6 +437,27 @@ describe('what each window has of its own', () => {
     app.engine.updateConditions(light);
     assert.equal(window.engine.conditions?.colorScheme, 'light');
     assert.equal(window.engine.root.classList.contains('dark'), false);
+  });
+
+  it('draws a new scheme and what is bound from the same report in one commit', async () => {
+    const host = fakeHost();
+    const { app, fabric, windows } = start('MainWindowApp', host, [], light);
+    const note = (await windows.open(fixtures['SchemeWindow']!))!;
+    await settle();
+    const { dark } = (fixtures['SchemeWindow'] as unknown as { made: SchemeWindow[] }).made.at(-1)!;
+    const drawn: unknown[] = [];
+    const completeRoot = fabric.completeRoot;
+    fabric.completeRoot = (surface, children) => {
+      completeRoot.call(fabric, surface, children);
+      if (surface !== note.surface) return;
+      drawn.push(
+        ['sheet', 'bound'].map((id) => byTestId(fabric, surface, id)?.props['backgroundColor']),
+      );
+    };
+    app.engine.inOnePass(() => app.engine.updateConditions({ ...light, colorScheme: 'dark' }));
+    dark.set(true);
+    await settle();
+    assert.deepEqual(drawn, [['rgb(0, 0, 0)', '#000000']]);
   });
 
   it('has the platform class the app has on its root', async () => {
