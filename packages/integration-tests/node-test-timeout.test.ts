@@ -126,6 +126,169 @@ describe('the default node --test timeout', () => {
       } else assert.match(output, /fixture\.test\.mjs/, output);
     }));
 
+  // Node 22 bounds the file itself, by `--test-timeout`.
+  describe('a test file that never ends', { skip: major < PER_TEST_FROM }, () => {
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const run = (dir: string, extra: Record<string, string> = {}, args = ['fixture.test.mjs']) =>
+      spawnSync(process.execPath, [wrapper, '--test-reporter=spec', ...args], {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 45_000,
+        killSignal: 'SIGKILL',
+        env: env({ NGN_NODE_TEST_FILE_TIMEOUT_MS: '2000', ...extra }),
+      });
+    const stopped = (source: string, check?: (dir: string) => void) =>
+      inFixture(source, (dir) => {
+        const result = run(dir);
+        const output = result.stdout + result.stderr;
+        assert.equal(result.status, 1, output);
+        assert.match(output, /stopped fixture\.test\.mjs, still running after 2 seconds/, output);
+        check?.(dir);
+        return output;
+      });
+
+    it('is stopped and named where a test blocks the process, with what it was waiting for', async () => {
+      let pid = 0;
+      const output = stopped(
+        `import { it } from 'node:test';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+it('blocks', () => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)']);
+  writeFileSync('child', String(child.pid));
+  // As spawnSync does, for a child that never ends.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+});
+`,
+        (dir) => (pid = Number(readFileSync(path.join(dir, 'child'), 'utf8'))),
+      );
+      assert.match(output, /It was running:\n.*setTimeout\(\(\) => \{\}, 60_000\)/, output);
+      // Killed, it is still listed until the system has cleared it away.
+      for (let waited = 0; alive(pid); waited += 50) {
+        assert.ok(waited < 10_000, 'what the test started is still running');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    });
+
+    it('is stopped and named where every test ended, after a worker of its own did', () => {
+      const output = stopped(`import { it } from 'node:test';
+import { writeFileSync } from 'node:fs';
+import { Worker } from 'node:worker_threads';
+it('leaves a timer', async () => {
+  writeFileSync('worker.mjs', '');
+  await new Promise((resolve) => new Worker('./worker.mjs').on('exit', resolve));
+  setInterval(() => {}, 1000);
+});
+`);
+      assert.match(output, /✔ leaves a timer/, output);
+    });
+
+    // A file that ends at once and leaves a process holding its output, started with `options`.
+    const leaving = (options: string) => `import { it } from 'node:test';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+it('leaves a process', () => {
+  const left = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], {
+    detached: true,
+    stdio: 'inherit',
+    ${options}
+  });
+  writeFileSync('left', String(left.pid));
+  left.unref();
+});
+`;
+    const leftIn = (dir: string) => Number(readFileSync(path.join(dir, 'left'), 'utf8'));
+    const idle = { NGN_NODE_TEST_FILE_TIMEOUT_MS: '600000', NGN_NODE_TEST_IDLE_TIMEOUT_MS: '2000' };
+
+    it('has what it left behind stopped and named, however many files ended after it', async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'node-test wrapper-'));
+      try {
+        writeFileSync(path.join(dir, 'a.test.mjs'), leaving(''));
+        for (let i = 0; i < 11; i++)
+          writeFileSync(
+            path.join(dir, `quick${i}.test.mjs`),
+            `import { it } from 'node:test'; it('quick', () => {});`,
+          );
+        const result = run(dir, idle, ['--test-concurrency=2', '*.test.mjs']);
+        const output = result.stdout + result.stderr;
+        assert.equal(result.status, 1, output);
+        assert.match(
+          output,
+          /^ {2}a\.test\.mjs left .*setTimeout\(\(\) => \{\}, 60_000\)$/m,
+          output,
+        );
+        assert.doesNotMatch(output, /quick\d+\.test\.mjs left/, output);
+        assert.doesNotMatch(result.stderr, /NGN_NODE_TEST/, 'an environment was printed');
+        // The runner got to its summary.
+        assert.match(output, /ℹ pass 12/, output);
+        for (let waited = 0; alive(leftIn(dir)); waited += 50) {
+          assert.ok(waited < 10_000, 'what the test left is still running');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('ends the run, naming the last files, where what it left cannot be found', () =>
+      inFixture(leaving('env: {},'), (dir) => {
+        try {
+          const result = run(dir, idle);
+          const output = result.stdout + result.stderr;
+          assert.equal(result.status, 1, output);
+          assert.match(output, /stopped the run, .*\n.*\n  fixture\.test\.mjs/, output);
+        } finally {
+          process.kill(leftIn(dir), 'SIGKILL');
+        }
+      }));
+
+    it('leaves alone another process that has the id of one that was killed', async () => {
+      const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)']);
+      try {
+        // The fixture lists the other process as a test file started long ago, and ends once the
+        // wrapper has looked at it.
+        inFixture(
+          `import { it } from 'node:test';
+import { existsSync, utimesSync, writeFileSync } from 'node:fs';
+it('waits', async () => {
+  const entry = process.env.NGN_NODE_TEST_RUNNING + '/${other.pid}';
+  writeFileSync(entry, 'other.test.mjs');
+  utimesSync(entry, 0, 0);
+  while (existsSync(entry)) await new Promise((resolve) => setTimeout(resolve, 20));
+});
+`,
+          (dir) => {
+            const result = run(dir);
+            assert.equal(result.status, 0, result.stdout + result.stderr);
+          },
+        );
+        // Its end, had it been killed, is only seen once this process is back in its event loop.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        assert.equal(other.exitCode ?? other.signalCode, null);
+      } finally {
+        other.kill('SIGKILL');
+      }
+    });
+
+    it('is reported where the processes cannot be listed', () =>
+      inFixture(
+        `import { it } from 'node:test';
+it('waits', () => new Promise((resolve) => setTimeout(resolve, 5000)));
+`,
+        (dir) => {
+          const result = run(dir, { PATH: dir });
+          assert.match(result.stderr, /cannot stop a test file: ps: /);
+        },
+      ));
+  });
+
   it('passes the exit code, the output and the node options through', () =>
     inFixture(
       `import { it } from 'node:test';
