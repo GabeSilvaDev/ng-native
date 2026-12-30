@@ -140,7 +140,7 @@ function listen<T>(player: NativePlayer, event: string, handler: (payload: T) =>
  *
  * `AudioPlayer` reports its whole state on `playbackStatusUpdate`, at the interval it was created
  * with, rather than splitting it across the several events `expo-video` uses - so unlike
- * `watchPlayer`, there is one listener, not several, and nothing to reset on a source change: the
+ * `watchPlayer`, there is one listener, not several, and a source change needs no listener: the
  * next status update carries the new source's own state.
  */
 export function watchAudioPlayer(player: NativePlayer | null): {
@@ -151,7 +151,7 @@ export function watchAudioPlayer(player: NativePlayer | null): {
   if (!player) return { state: state.asReadonly(), stop: () => {} };
 
   const subscription = listen(player, 'playbackStatusUpdate', (status: NativeAudioStatus) =>
-    state.set({
+    state.update((last) => ({
       playing: status.playing,
       status: status.error !== null ? 'error' : status.isLoaded ? 'readyToPlay' : 'loading',
       currentTime: status.currentTime,
@@ -159,8 +159,12 @@ export function watchAudioPlayer(player: NativePlayer | null): {
       muted: status.mute,
       // Not on the status event; the player's own property is the current value.
       volume: player.volume ?? INITIAL.volume,
-      ended: status.didJustFinish,
-    }),
+      // Said once, as it finishes. It holds while the player is stopped on the same source, which
+      // the duration tells: 0 while a new one loads, and iOS may send no status until it has.
+      ended:
+        status.didJustFinish ||
+        (last.ended && !status.playing && status.duration === last.duration),
+    })),
   );
 
   return {

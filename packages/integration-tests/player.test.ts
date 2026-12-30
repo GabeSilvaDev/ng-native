@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { Injector, runInInjectionContext } from '@angular/core';
-import { watchPlayer, type NativePlayer } from '@ng-native/expo/player';
+import { watchAudioPlayer, watchPlayer, type NativePlayer } from '@ng-native/expo/player';
 import { audioPlayer, audioRecorder } from '@ng-native/expo/audio';
 import { videoPlayer } from '@ng-native/expo/video';
 
@@ -298,6 +298,60 @@ describe('owning a player', () => {
     assert.equal(owned.state().status, 'error', 'an error wins over loading');
 
     injector.destroy();
+  });
+
+  it('keeps an audio player ended until it plays again, though expo-audio says it finished once', () => {
+    const native = player();
+    const { state } = watchAudioPlayer(native);
+    const stopped = {
+      playing: false,
+      mute: false,
+      duration: 120,
+      currentTime: 120,
+      isLoaded: true,
+      didJustFinish: false,
+      error: null,
+    };
+
+    native.emit('playbackStatusUpdate', stopped);
+    assert.equal(state().ended, false, 'stopped, and never finished');
+
+    native.emit('playbackStatusUpdate', { ...stopped, didJustFinish: true });
+    native.emit('playbackStatusUpdate', { ...stopped, mute: true });
+    assert.deepEqual([state().ended, state().muted], [true, true]);
+    native.emit('playbackStatusUpdate', { ...stopped, currentTime: 0 });
+    assert.equal(state().ended, true, 'rewound, and not playing yet');
+
+    native.emit('playbackStatusUpdate', { ...stopped, playing: true, currentTime: 1 });
+    assert.equal(state().ended, false);
+    native.emit('playbackStatusUpdate', { ...stopped, currentTime: 2 });
+    assert.equal(state().ended, false, 'paused partway');
+  });
+
+  it('does not carry the end of one audio source over to the next', () => {
+    const finished = {
+      playing: false,
+      mute: false,
+      duration: 120,
+      currentTime: 120,
+      isLoaded: true,
+      didJustFinish: true,
+      error: null,
+    };
+    const next = { ...finished, currentTime: 0, didJustFinish: false };
+
+    const loading = player();
+    const first = watchAudioPlayer(loading);
+    loading.emit('playbackStatusUpdate', finished);
+    loading.emit('playbackStatusUpdate', { ...next, duration: 0, isLoaded: false });
+    assert.equal(first.state().ended, false, 'the next source is loading');
+
+    // iOS may say nothing of a source it is loading: the next status has it loaded.
+    const loaded = player();
+    const second = watchAudioPlayer(loaded);
+    loaded.emit('playbackStatusUpdate', finished);
+    loaded.emit('playbackStatusUpdate', { ...next, duration: 45 });
+    assert.equal(second.state().ended, false, 'the next source has loaded');
   });
 });
 
