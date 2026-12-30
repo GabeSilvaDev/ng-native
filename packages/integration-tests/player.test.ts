@@ -328,7 +328,15 @@ describe('owning a player', () => {
     assert.equal(state().ended, false, 'paused partway');
   });
 
-  it('does not carry the end of one audio source over to the next', () => {
+  it('clears an audio player ended when it is given another source, even one as long', () => {
+    const replaced: unknown[] = [];
+    const native = {
+      ...player(),
+      replace(this: unknown, source: unknown) {
+        replaced.push(this, source);
+      },
+    };
+    const { state } = watchAudioPlayer(native);
     const finished = {
       playing: false,
       mute: false,
@@ -338,20 +346,16 @@ describe('owning a player', () => {
       didJustFinish: true,
       error: null,
     };
-    const next = { ...finished, currentTime: 0, didJustFinish: false };
 
-    const loading = player();
-    const first = watchAudioPlayer(loading);
-    loading.emit('playbackStatusUpdate', finished);
-    loading.emit('playbackStatusUpdate', { ...next, duration: 0, isLoaded: false });
-    assert.equal(first.state().ended, false, 'the next source is loading');
+    native.emit('playbackStatusUpdate', finished);
+    assert.equal(state().ended, true);
 
-    // iOS may say nothing of a source it is loading: the next status has it loaded.
-    const loaded = player();
-    const second = watchAudioPlayer(loaded);
-    loaded.emit('playbackStatusUpdate', finished);
-    loaded.emit('playbackStatusUpdate', { ...next, duration: 45 });
-    assert.equal(second.state().ended, false, 'the next source has loaded');
+    native.replace('next.mp3');
+    assert.deepEqual(replaced, [native, 'next.mp3'], 'the player still gets its source');
+    assert.equal(state().ended, false, 'before any status says so: iOS may send none yet');
+
+    native.emit('playbackStatusUpdate', { ...finished, currentTime: 0, didJustFinish: false });
+    assert.equal(state().ended, false, 'the next source has loaded, and is as long');
   });
 });
 
